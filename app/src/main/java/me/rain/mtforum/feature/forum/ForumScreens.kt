@@ -35,7 +35,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.distinctUntilChanged
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import me.rain.mtforum.core.network.*
+import me.rain.mtforum.core.data.SearchHistoryStore
 import me.rain.mtforum.core.ui.*
 import me.rain.mtforum.core.ui.icons.*
 import top.yukonga.miuix.kmp.basic.*
@@ -73,6 +76,7 @@ fun TopicsScreen(
     sessionKey: Boolean = false,
     onBack: (() -> Unit)? = null,
     onSearch: () -> Unit = {},
+    refreshToken: Int = 0,
     onCompose: (() -> Unit)? = null,
     onOpen: (String, String) -> Unit,
 ) {
@@ -92,6 +96,9 @@ fun TopicsScreen(
     var loading by remember(url, sessionKey) { mutableStateOf(false) }
     var loadingMore by remember(url, sessionKey) { mutableStateOf(false) }
     var refresh by remember { mutableIntStateOf(0) }
+    LaunchedEffect(refreshToken) {
+        if (refreshToken > 0) refresh++
+    }
     var nextFeedOffset by remember { mutableIntStateOf(0) }
     var loadMoreJob by remember { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
@@ -142,6 +149,62 @@ fun TopicsScreen(
         refresh++
     }
 
+
+    fun requestNextTopics() {
+        if (loading || loadingMore || !hasMore || topics.isEmpty() || error != null) return
+        loadingMore = true
+        loadMoreJob = scope.launch {
+            try {
+                if (home) {
+                    val eligible = selectedViews.filter { homePages[it]?.next != null }
+                    if (eligible.isNotEmpty()) {
+                        val offset = nextFeedOffset % eligible.size
+                        val rotated = eligible.drop(offset) + eligible.take(offset)
+                        for (view in rotated.take(2)) {
+                            val before = homePages[view] ?: continue
+                            val target = before.next ?: continue
+                            val result = repository.topics(target, refresh = refresh > 0)
+                            val merged = (before.topics + result.first).distinctBy { it.id }
+                            homePages[view] = before.copy(
+                                topics = merged,
+                                next = result.second?.takeUnless {
+                                    it == target || merged.size == before.topics.size
+                                },
+                            )
+                        }
+                        nextFeedOffset += minOf(2, eligible.size)
+                    }
+                } else {
+                    val target = boardNext ?: return@launch
+                    val result = repository.topics(target, refresh = refresh > 0)
+                    val merged = (boardTopics + result.first).distinctBy { it.id }
+                    boardNext = result.second?.takeUnless {
+                        it == target || merged.size == boardTopics.size
+                    }
+                    boardTopics = merged
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = e.readable()
+            } finally {
+                loadingMore = false
+            }
+        }
+    }
+
+    LaunchedEffect(scroll, topics.size, hasMore, loading, loadingMore, error, selectedMask, refresh) {
+        if (topics.isNotEmpty() && hasMore && !loading && !loadingMore && error == null) {
+            snapshotFlow {
+                val layout = scroll.layoutInfo
+                val last = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
+                layout.totalItemsCount > 0 && last >= layout.totalItemsCount - 3
+            }.distinctUntilChanged().collect { atEnd ->
+                if (atEnd) requestNextTopics()
+            }
+        }
+    }
+
     Column(Modifier.fillMaxSize()) {
         PageHeader(title, onBack) {
             if (home) {
@@ -163,7 +226,7 @@ fun TopicsScreen(
                 state = scroll,
                 modifier = Modifier.weight(1f),
                 contentPadding = PaddingValues(20.dp, 12.dp, 20.dp, if (home) 128.dp else 36.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 error?.let {
                     item {
@@ -194,51 +257,15 @@ fun TopicsScreen(
                         Box(Modifier.fillMaxWidth(), Alignment.Center) { CircularProgressIndicator() }
                     }
                 }
-                if (hasMore) {
-                    item(key = "guide-more") {
-                        ActionButton(
-                            if (loadingMore || loading) "加载中" else "加载更多",
-                            Modifier.fillMaxWidth(),
-                            primary = false,
-                            loading = loadingMore || loading,
-                        ) {
-                            if (loading || loadingMore) return@ActionButton
-                            loadMoreJob = scope.launch {
-                                loadingMore = true
-                                error = null
-                                try {
-                                    if (home) {
-                                        // At most two pages per tap, sequentially, to keep forum pressure low.
-                                        val eligible = selectedViews.filter { homePages[it]?.next != null }
-                                        if (eligible.isNotEmpty()) {
-                                            val offset = nextFeedOffset % eligible.size
-                                            val toLoad = (eligible.drop(offset) + eligible.take(offset)).take(2)
-                                            for (view in toLoad) {
-                                                val before = homePages[view] ?: continue
-                                                val target = before.next ?: continue
-                                                val result = repository.topics(target, refresh = refresh > 0)
-                                                homePages[view] = before.copy(
-                                                    topics = (before.topics + result.first).distinctBy { it.id },
-                                                    next = result.second,
-                                                )
-                                            }
-                                            nextFeedOffset += toLoad.size
-                                        }
-                                    } else {
-                                        val target = boardNext ?: return@launch
-                                        val result = repository.topics(target, refresh = refresh > 0)
-                                        boardTopics = (boardTopics + result.first).distinctBy { it.id }
-                                        boardNext = result.second
-                                    }
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    error = e.readable()
-                                } finally {
-                                    loadingMore = false
-                                }
-                            }
-                        }
+                if (loadingMore) {
+                    item(key = "guide-more-progress") {
+                        Text(
+                            "正在加载下一页…",
+                            Modifier.fillMaxWidth().padding(vertical = 15.dp),
+                            fontSize = 12.sp,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        )
                     }
                 }
             }
@@ -316,30 +343,12 @@ private fun GuideFeedSelector(selectedMask: Int, onSelect: (Int) -> Unit) {
 
 @Composable
 fun FilterBar(items: List<String>, selected: Int, onSelect: (Int) -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        items.forEachIndexed { index, title ->
-            Button(
-                onClick = { onSelect(index) },
-                modifier = Modifier.weight(1f),
-                insideMargin = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
-                minWidth = 0.dp,
-                colors =
-                    if (selected == index) ButtonDefaults.buttonColorsPrimary()
-                    else ButtonDefaults.buttonColors(),
-            ) {
-                Text(
-                    title,
-                    fontSize = 13.sp,
-                    color =
-                        if (selected == index) MiuixTheme.colorScheme.onPrimary
-                        else MiuixTheme.colorScheme.onSecondaryVariant,
-                )
-            }
-        }
-    }
+    AnimatedSectionTabs(
+        tabs = items,
+        selectedTabIndex = selected,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 17.dp, vertical = 6.dp),
+        onTabSelected = onSelect,
+    )
 }
 
 @Composable
@@ -360,8 +369,11 @@ internal fun TopicCard(
             }
         }
     }
-    Card(Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).clickable(onClick = onClick)) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
+    Card(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).clickable(onClick = onClick)) {
+        Column(
+            Modifier.padding(horizontal = 15.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
             // Favorites may provide a thread title but no author or avatar. Do not
             // invent an "unknown author" identity or a fake initial avatar.
             if (topic.author.isNotBlank() || topic.time.isNotBlank() || topic.forum.isNotBlank()) {
@@ -370,7 +382,7 @@ internal fun TopicCard(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Row(
-                        Modifier.weight(1f).heightIn(min = if (topic.author.isBlank()) 26.dp else 48.dp)
+                        Modifier.weight(1f).heightIn(min = if (topic.author.isBlank()) 24.dp else 40.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .then(if (onAuthor != null && topic.author.isNotBlank())
                                 Modifier.clickable(onClick = onAuthor) else Modifier),
@@ -378,31 +390,63 @@ internal fun TopicCard(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         if (topic.author.isNotBlank()) {
-                            Avatar(if (showImages) topic.avatar else null, topic.author, size = 34)
+                            Avatar(if (showImages) topic.avatar else null, topic.author, size = 33)
                         }
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            if (topic.author.isNotBlank())
-                                Text(topic.author, fontSize = 14.sp, fontWeight = FontWeight.Medium,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (topic.author.isNotBlank()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(topic.author,
+                                        Modifier.weight(1f, fill = false),
+                                        fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    topic.level?.let { UserLevelPill(it) }
+                                }
+                            }
                             if (topic.time.isNotBlank())
                                 Text(topic.time, fontSize = 11.sp,
                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                         }
                     }
                     if (topic.forum.isNotBlank())
-                        Text(topic.forum, modifier = Modifier.widthIn(max = 100.dp),
-                            maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                        Text(
+                            topic.forum,
+                            modifier = Modifier.widthIn(max = 100.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MiuixTheme.colorScheme.onSurface.copy(alpha = .045f))
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            fontSize = 11.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        )
                 }
             }
-            Text(
-                topic.title,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.SemiBold,
-                lineHeight = 25.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (topic.isFeatured) {
+                    Icon(
+                        MiuixNavigationIcons.Flame,
+                        "精华帖",
+                        Modifier.padding(top = 3.dp).size(18.dp),
+                        tint = if (MiuixTheme.colorScheme.background.luminance() < 0.5f)
+                            Color(0xFFFFB35D) else Color(0xFFEA8531),
+                    )
+                }
+                Text(
+                    topic.title,
+                    modifier = Modifier.weight(1f),
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 24.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             if (topic.hasHiddenContent) HiddenContentBadge()
             if (topic.excerpt.isNotBlank() && topic.excerpt != topic.title)
                 Text(
@@ -460,7 +504,7 @@ internal fun HiddenContentBadge() {
 private fun TopicStat(
     icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, value: String, modifier: Modifier,
 ) {
-    Row(modifier.padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically,
+    Row(modifier.padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center) {
         Icon(icon, label, Modifier.size(15.dp), tint = MiuixTheme.colorScheme.onSurfaceVariantSummary)
         Spacer(Modifier.width(6.dp))
@@ -609,13 +653,21 @@ private fun CommunityBoardRow(board: ForumBoard, onClick: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Box(
-            Modifier.size(42.dp)
-                .clip(RoundedCornerShape(15.dp))
-                .background(MiuixTheme.colorScheme.onSurface.copy(alpha = .055f)),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(MiuixNavigationIcons.Community, null, Modifier.size(24.dp))
+        if (LocalShowImages.current && !board.iconUrl.isNullOrBlank()) {
+            AsyncImage(
+                model = board.iconUrl,
+                contentDescription = "${board.title}板块图标",
+                modifier = Modifier.size(44.dp).clip(RoundedCornerShape(14.dp)),
+                contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+            )
+        } else {
+            Box(
+                Modifier.size(44.dp).clip(RoundedCornerShape(14.dp))
+                    .background(MiuixTheme.colorScheme.onSurface.copy(alpha = .055f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(MiuixNavigationIcons.Community, null, Modifier.size(23.dp))
+            }
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(board.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
@@ -654,6 +706,10 @@ fun SearchScreen(
     onOpen: (String, String) -> Unit,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
+    val searchContext = LocalContext.current
+    val recentSearches = remember(searchContext) {
+        mutableStateListOf<String>().apply { addAll(SearchHistoryStore.load(searchContext)) }
+    }
     var result by remember { mutableStateOf<NativeDocument?>(null) }
     var topics by remember { mutableStateOf<List<Topic>>(emptyList()) }
     var nextPage by remember { mutableStateOf<String?>(null) }
@@ -663,8 +719,12 @@ fun SearchScreen(
     var searched by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
-    fun search() {
-        if (busy || query.isBlank()) return
+    fun search(term: String = query) {
+        val keyword = term.trim()
+        if (busy || keyword.isBlank()) return
+        query = keyword
+        recentSearches.clear()
+        recentSearches.addAll(SearchHistoryStore.record(searchContext, keyword))
         scope.launch {
             busy = true
             error = null
@@ -680,7 +740,7 @@ fun SearchScreen(
                         ?: throw ForumException("搜索暂时不可用，请稍后重试")
                 val fields =
                     form.fields.filter { it.type == "hidden" }.map { it.key to it.value } +
-                        listOf("srchtxt" to query.trim(), "searchsubmit" to "yes", "mod" to "forum")
+                        listOf("srchtxt" to keyword, "searchsubmit" to "yes", "mod" to "forum")
                 val response =
                     repository.submit(
                         form.copy(method = "POST"),
@@ -702,22 +762,34 @@ fun SearchScreen(
             }
         }
     }
-    fun loadMore() {
+    val searchScroll = rememberLazyListState()
+    fun requestNextSearchPage() {
         val next = nextPage ?: return
-        if (busy || loadingMore) return
+        if (busy || loadingMore || moreError != null) return
+        loadingMore = true
         scope.launch {
-            loadingMore = true
-            moreError = null
             try {
                 val (page, following) = repository.topics(next)
-                topics = (topics + page).distinctBy { it.id }
-                nextPage = following?.takeUnless { it == next }
+                val merged = (topics + page).distinctBy { it.id }
+                nextPage = following?.takeUnless { it == next || merged.size == topics.size }
+                topics = merged
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 moreError = e.readable()
             } finally {
                 loadingMore = false
+            }
+        }
+    }
+    LaunchedEffect(searchScroll, topics.size, nextPage, busy, loadingMore, moreError) {
+        if (topics.isNotEmpty() && nextPage != null && !busy && !loadingMore && moreError == null) {
+            snapshotFlow {
+                val layout = searchScroll.layoutInfo
+                val last = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
+                layout.totalItemsCount > 0 && last >= layout.totalItemsCount - 3
+            }.distinctUntilChanged().collect { atEnd ->
+                if (atEnd) requestNextSearchPage()
             }
         }
     }
@@ -745,11 +817,81 @@ fun SearchScreen(
             }
         else
             LazyColumn(
+                state = searchScroll,
                 contentPadding = PaddingValues(20.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
+                if (!searched && recentSearches.isNotEmpty()) {
+                    item("recent-searches") {
+                        Column(
+                            Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "最近搜索",
+                                    modifier = Modifier.weight(1f),
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    "清空",
+                                    Modifier.clip(RoundedCornerShape(12.dp))
+                                        .clickable {
+                                            recentSearches.clear()
+                                            SearchHistoryStore.clear(searchContext)
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                    fontSize = 12.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                )
+                            }
+                            recentSearches.toList().forEach { term ->
+                                Row(
+                                    Modifier.fillMaxWidth()
+                                        .clip(RoundedCornerShape(15.dp))
+                                        .background(
+                                            MiuixTheme.colorScheme.onSurface.copy(alpha = .045f)
+                                        ),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Row(
+                                        Modifier.weight(1f)
+                                            .clickable { search(term) }
+                                            .padding(horizontal = 14.dp, vertical = 13.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(11.dp),
+                                    ) {
+                                        Icon(
+                                            MiuixIcons.Useful.Search, null, Modifier.size(16.dp),
+                                            tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                        )
+                                        Text(
+                                            term,
+                                            fontSize = 14.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Text(
+                                        "删除",
+                                        Modifier.clickable {
+                                            recentSearches.remove(term)
+                                            SearchHistoryStore.remove(searchContext, term)
+                                        }.padding(horizontal = 13.dp, vertical = 12.dp),
+                                        fontSize = 12.sp,
+                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 error?.let { item { EmptyState("搜索结果", it) } }
-                if (topics.isEmpty() && error == null)
+                if (topics.isEmpty() && error == null && (searched || recentSearches.isEmpty()))
                     item {
                         EmptyState(
                             if (searched) "没有找到相关帖子" else "发现感兴趣的内容",
@@ -761,19 +903,19 @@ fun SearchScreen(
                         onAuthor = topic.authorUrl?.let { authorUrl -> { onOpen(topic.author, authorUrl) } },
                     ) { onOpen(topic.title, topic.url) }
                 }
-                if (nextPage != null || loadingMore || moreError != null) {
-                    item {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            moreError?.let { message ->
-                                Text(message, fontSize = 13.sp,
-                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-                            }
-                            if (nextPage != null) ActionButton(
-                                if (loadingMore) "加载中" else if (moreError != null) "重试加载" else "加载更多",
-                                Modifier.fillMaxWidth(), primary = false, loading = loadingMore,
-                            ) { loadMore() }
-                        }
-                    }
+                if (loadingMore) item {
+                    Text("正在加载下一页…", Modifier.fillMaxWidth().padding(14.dp),
+                        fontSize = 12.sp,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                }
+                if (moreError != null) item {
+                    Text("下一页加载失败，点击重试",
+                        Modifier.fillMaxWidth().clickable {
+                            moreError = null
+                            requestNextSearchPage()
+                        }.padding(14.dp), fontSize = 12.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                 }
             }
     }
@@ -797,11 +939,16 @@ fun ThreadScreen(
     var visitedPages by remember(url) { mutableStateOf(setOf(url)) }
     var loadMoreJob by remember(url) { mutableStateOf<Job?>(null) }
     var feedback by remember(url) { mutableStateOf<String?>(null) }
+    var liked by rememberSaveable(url) { mutableStateOf(false) }
+    var favorited by rememberSaveable(url) { mutableStateOf(false) }
+    var favoriteRevision by remember(url) { mutableIntStateOf(0) }
+    var actionInProgress by remember(url) { mutableStateOf<Boolean?>(null) }
     val scroll = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val commentBackdrop = rememberLayerBackdrop()
     var replyTarget by remember(url) { mutableStateOf<ThreadReplyTarget?>(null) }
+    var rewardTarget by remember(url) { mutableStateOf<Pair<String, String>?>(null) }
 
     LaunchedEffect(url, refresh) {
         // A refresh replaces the entire accumulated comment stream, not just page one.
@@ -822,6 +969,26 @@ fun ThreadScreen(
         }
     }
 
+    // Determine the initial star state from the user's real favorite list, never from an
+    // optimistic in-memory tap count. Avoid resetting state while a mutation is running.
+    LaunchedEffect(detail?.tid, loggedIn) {
+        val tid = detail?.tid
+        if (loggedIn && !tid.isNullOrBlank() && actionInProgress == null) {
+            val startedAtRevision = favoriteRevision
+            try {
+                val confirmed = repository.isThreadFavorited(tid)
+                // A slower initial lookup must not overwrite a user's newer tap.
+                if (favoriteRevision == startedAtRevision && actionInProgress == null) {
+                    favorited = confirmed
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Keep existing state when favorite list lookup is unavailable.
+            }
+        }
+    }
+
     fun reply(pid: String? = null, author: String? = null) {
         if (!loggedIn) {
             onLogin()
@@ -834,6 +1001,30 @@ fun ThreadScreen(
                 author = author,
             )
         }
+    }
+
+    fun openThreadContent(title: String, target: String) {
+        val destination = target.toHttpUrlOrNull()
+        val isReply = destination?.host == ForumRepository.Host &&
+            destination.queryParameter("mod") == "post" &&
+            destination.queryParameter("action") == "reply" &&
+            (destination.queryParameter("tid") == detail?.tid ||
+                destination.queryParameter("tid").isNullOrBlank())
+        if (isReply) {
+            val pid = destination?.queryParameter("repquote")
+                ?: destination?.queryParameter("reppost")
+            reply(pid)
+        } else {
+            onOpen(title, target)
+        }
+    }
+
+    fun reward(post: ContentPost) {
+        if (!loggedIn) {
+            onLogin()
+            return
+        }
+        if (post.id.isNotBlank()) rewardTarget = post.id to post.author
     }
 
     fun share() {
@@ -853,17 +1044,44 @@ fun ThreadScreen(
             return
         }
         val tid = detail?.tid ?: return
-        if (busy) return
+        if (busy || actionInProgress != null) return
+        if (!favorite && liked) return
+        // Update immediately before scheduling the network request. Both icons
+        // remain visible without any loading UI or success toast.
+        actionInProgress = favorite
+        val previouslyFavorited = favorited
+        val previouslyLiked = liked
+        if (favorite) {
+            favorited = !previouslyFavorited
+            favoriteRevision++
+        } else {
+            liked = true
+        }
         scope.launch {
-            busy = true
             try {
-                feedback = repository.topicAction(tid, favorite)
+                val result = when {
+                    favorite && previouslyFavorited -> repository.unfavoriteThread(tid)
+                    else -> repository.topicAction(tid, favorite)
+                }
+                if (favorite) favorited = result.selected else liked = result.selected
             } catch (e: CancellationException) {
+                // The request may already have reached the server. Do not undo
+                // the local state on an inconclusive cancellation.
                 throw e
+            } catch (e: SessionExpiredException) {
+                if (favorite) favorited = previouslyFavorited else liked = previouslyLiked
+                android.util.Log.w("MtForumTopicAction", "Session expired", e)
+            } catch (e: TopicActionRejectedException) {
+                // Only an explicit server rejection reverses the optimistic UI.
+                if (favorite) favorited = previouslyFavorited else liked = previouslyLiked
+                android.util.Log.w("MtForumTopicAction", "Server rejected action", e)
             } catch (e: Exception) {
-                feedback = e.readable()
+                // An AJAX response without expected text, an out-of-date
+                // favorites list or an interrupted connection cannot prove
+                // failure. Do not erase a successful first tap.
+                android.util.Log.w("MtForumTopicAction", "Action status uncertain", e)
             } finally {
-                busy = false
+                actionInProgress = null
             }
         }
     }
@@ -955,8 +1173,9 @@ fun ThreadScreen(
                                 if (hasOriginalPost) {
                                     val original = data.posts.first()
                                     item(key = "thread-original") {
-                                        ThreadPostCard(original, compact = false, onOpen = onOpen,
-                                            onReply = { reply(original.id, original.author) })
+                                        ThreadPostCard(original, compact = false, onOpen = ::openThreadContent,
+                                            onReply = null,
+                                            onReward = { reward(original) })
                                     }
                                 }
                                 val comments = if (hasOriginalPost) data.posts.drop(1) else data.posts
@@ -977,8 +1196,9 @@ fun ThreadScreen(
                                     }
                                 }
                                 items(comments, key = { "comment-${it.id}" }) { post ->
-                                    ThreadPostCard(post, compact = true, onOpen = onOpen,
-                                        onReply = { reply(post.id, post.author) })
+                                    ThreadPostCard(post, compact = true, onOpen = ::openThreadContent,
+                                        onReply = { reply(post.id, post.author) },
+                                        onReward = { reward(post) })
                                 }
                                 if (nextPage != null || moreLoading || moreError != null) {
                                     item(key = "thread-more-comments") {
@@ -1031,7 +1251,9 @@ fun ThreadScreen(
                 }
                 ThreadActionBar(
                     backdrop = commentBackdrop,
-                    enabled = !busy,
+                    enabled = !busy && actionInProgress == null,
+                    liked = liked,
+                    favorited = favorited,
                     onReply = { reply() },
                     onLike = { topicAction(false) },
                     onFavorite = { topicAction(true) },
@@ -1044,6 +1266,22 @@ fun ThreadScreen(
                     },
                 )
             }
+        }
+    }
+    rewardTarget?.let { (pid, author) ->
+        detail?.tid?.let { tid ->
+            ThreadRewardSheet(
+                repository = repository,
+                tid = tid,
+                pid = pid,
+                author = author,
+                onDismiss = { rewardTarget = null },
+                onDone = { result ->
+                    rewardTarget = null
+                    feedback = result
+                    refresh++
+                },
+            )
         }
     }
     replyTarget?.let { target ->
@@ -1062,11 +1300,13 @@ fun ThreadScreen(
 }
 
 @Composable
-private fun ThreadPostCard(
+internal fun ThreadPostCard(
     post: ContentPost,
     compact: Boolean,
     onOpen: (String, String) -> Unit,
-    onReply: () -> Unit,
+    onReply: (() -> Unit)?,
+    onReward: () -> Unit,
+    showActions: Boolean = true,
 ) {
     Card(Modifier.fillMaxWidth()) {
         Column(
@@ -1083,7 +1323,18 @@ private fun ThreadPostCard(
                     },
                 ) { Avatar(post.avatar, post.author, size = if (compact) 34 else 30) }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(post.author, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Row(verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Text(
+                            post.author,
+                            Modifier.weight(1f, fill = false),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        post.level?.let { UserLevelPill(it) }
+                    }
                     if (post.time.isNotBlank()) Text(
                         post.time, fontSize = 11.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -1102,8 +1353,24 @@ private fun ThreadPostCard(
                     onClick = { onOpen(link.text, link.url) },
                 )
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            if (showActions) Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            ) {
                 Row(
+                    Modifier.clip(RoundedCornerShape(18.dp))
+                        .background(MiuixTheme.colorScheme.onSurface.copy(alpha = .055f))
+                        .clickable(onClick = onReward)
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text("✦", fontSize = 15.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                    Text("打赏", fontSize = 12.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                }
+                if (compact && onReply != null) Row(
                     Modifier.clip(RoundedCornerShape(18.dp))
                         .background(MiuixTheme.colorScheme.onSurface.copy(alpha = .055f))
                         .clickable(onClick = onReply)
